@@ -117,7 +117,91 @@ class StreamingReviewTests(unittest.TestCase):
         with patch.object(tools, "_run", side_effect=[(0, "ID=apt"), (0, "installed")]) as run:
             result = json.loads(tools.game_stream_handler({"action": "install", "role": "client"}))
         self.assertEqual(result["package"], "moonlight-qt")
+        self.assertIn("sudo -n ", run.call_args.args[0])
         self.assertIn("moonlight-qt", run.call_args.args[0])
+
+    def test_install_sudo_password_failure_returns_actionable_hint(self):
+        with patch.object(tools, "_run", side_effect=[(0, "ID=apt"), (1, "sudo: a password is required")]):
+            result = json.loads(tools.game_stream_handler({"action": "install", "role": "host"}))
+        self.assertTrue(result["success"])
+        self.assertEqual(result["rc"], 1)
+        self.assertIn("sudo apt-get install -y sunshine", result["hint"])
+
+    def test_unattended_turn_blocks_mutating_actions_by_default(self):
+        for action, extra in (
+            ("install", {"role": "host"}),
+            ("start", {"state": "restart"}),
+            ("configure", {"settings": {"encoder": "nvenc"}}),
+            ("launch", {"host": "localhost"}),
+        ):
+            with self.subTest(action=action):
+                with patch.object(tools, "_is_unattended_turn", return_value=True), \
+                     patch.object(tools, "_run") as run, \
+                     patch.object(tools, "_host_run") as host_run:
+                    result = json.loads(tools.game_stream_handler({"action": action, **extra}))
+                self.assertFalse(result["success"])
+                self.assertIn("unattended", result["error"])
+                run.assert_not_called()
+                host_run.assert_not_called()
+
+    def test_unattended_turn_allows_readonly_and_opted_in_mutations(self):
+        with patch.object(tools, "_is_unattended_turn", return_value=True), \
+             patch.object(tools, "_probe_ports", return_value={p: "OPEN" for p in tools.STREAM_PORTS}):
+            ro = json.loads(tools.game_stream_handler({"action": "preflight", "host": "localhost"}))
+        self.assertTrue(ro["success"])
+        self.assertTrue(ro["stream_ready"])
+
+        with patch.object(tools, "_is_unattended_turn", return_value=True), \
+             patch.object(tools, "_plugin_settings", return_value={
+                 "default_host": "",
+                 "default_ssh_user": "",
+                 "default_ssh_host": "",
+                 "allow_unattended_mutations": True,
+                 "command_timeout_seconds": 30,
+             }), \
+             patch.object(tools, "_run", side_effect=[(0, "ID=apt"), (0, "installed")]):
+            mut = json.loads(tools.game_stream_handler({"action": "install", "role": "host"}))
+        self.assertTrue(mut["success"])
+
+    def test_plugin_config_defaults_fill_omitted_host_and_ssh(self):
+        cfg = {
+            "default_host": "onyx-linux",
+            "default_ssh_user": "jeffrey",
+            "default_ssh_host": "onyx-linux",
+            "allow_unattended_mutations": False,
+            "command_timeout_seconds": 45,
+        }
+        with patch.object(tools, "_plugin_settings", return_value=cfg), \
+             patch.object(tools, "_probe_ports", return_value={p: "OPEN" for p in tools.STREAM_PORTS}) as probe:
+            res = json.loads(tools.game_stream_handler({"action": "preflight"}))
+        self.assertTrue(res["success"])
+        self.assertEqual(res["host"], "onyx-linux")
+        probe.assert_called_once_with("onyx-linux")
+
+        with patch.object(tools, "_plugin_settings", return_value=cfg), \
+             patch.object(tools, "_ssh", return_value=(0, "ok")) as ssh:
+            status = json.loads(tools.game_stream_handler({"action": "status"}))
+        self.assertTrue(status["success"])
+        self.assertEqual(ssh.call_args.args[:2], ("jeffrey", "onyx-linux"))
+        self.assertEqual(ssh.call_args.args[3], 45)
+
+    def test_discover_without_tailscale_gives_clear_hint(self):
+        with patch.object(tools, "_find_binary", return_value=None):
+            result = json.loads(tools.game_stream_handler({"action": "discover"}))
+        self.assertTrue(result["success"])
+        self.assertFalse(result["tailscale_installed"])
+        self.assertIn("tailscale", result["hint"].lower())
+
+    def test_launch_accepts_moonlight_qt_binary_fallback(self):
+        proc = Mock(pid=456)
+        proc.poll.return_value = None
+        with patch.object(tools, "_probe_ports", return_value={p: "OPEN" for p in tools.STREAM_PORTS}), \
+             patch.object(tools, "_run", side_effect=[(0, "/usr/bin/moonlight-qt"), (0, "")]), \
+             patch.object(tools.subprocess, "Popen", return_value=proc) as popen, \
+             patch.object(tools.time, "sleep"):
+            result = json.loads(tools.game_stream_handler({"action": "launch", "host": "localhost"}))
+        self.assertTrue(result["success"])
+        self.assertEqual(popen.call_args.args[0][0], "moonlight-qt")
 
 
 if __name__ == "__main__":
