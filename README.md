@@ -18,6 +18,24 @@ It adds one action-based tool, `game_stream`. Read-only actions are safe to
 run any time; the tool writes to remote machines only over SSH, and only
 when the chosen action says so.
 
+## Install (Hermes Agent 1.0+)
+
+Install from the Hermes Plugin Catalog / Hermes Market:
+
+```bash
+hermes plugins install sunshine-moonlight --enable
+```
+
+Or open the Hermes Market install link in Hermes Desktop:
+`hermes://plugin/install?name=sunshine-moonlight`
+
+Configure optional defaults (default Sunshine host, SSH target, timeout, and
+unattended-run guard) via the terminal editor or Desktop **Settings → Plugins**:
+
+```bash
+hermes plugins config sunshine-moonlight
+```
+
 ## Actions
 
 | Action | What it does |
@@ -40,20 +58,27 @@ remote machine over SSH (BatchMode, short connect timeout).
 
 ## Requirements
 
-- Hermes Agent >= 0.21.3
-- Linux: local actions drive the Sunshine **user** systemd service and use
-  standard tools (`pgrep`, `ss`). Remote targets are expected to be Linux
-  hosts reachable over SSH.
-- Sunshine and/or Moonlight themselves are installed by the `install`
-  action (or already present); the plugin has no Python dependencies.
+- Hermes Agent >= 0.21.3 (including Hermes Agent 1.0+)
+- Linux (`platforms: [linux]`): local actions drive the Sunshine **user** systemd
+  service and use standard tools (`pgrep`, `ss`). Remote targets are expected to
+  be Linux hosts reachable over SSH.
+- Sunshine and/or Moonlight (`moonlight` / `moonlight-qt`) are installed by the
+  `install` action (or already present); the plugin has no Python dependencies.
 
-## Notes on the security scan
+## Notes on the security scan & unattended runs
 
-`hermes plugins validate` reports a `caution` for `sudo` use in
-`tools.py` — that is the `install` action elevating to install the
-`sunshine` / `moonlight-qt` system packages. Nothing else in the plugin
+`hermes plugins validate` may note `sudo -n` use in `tools.py` — that is the
+`install` action elevating non-interactively to install the `sunshine` /
+`moonlight-qt` system packages (and failing fast with a manual command hint if a
+password or TTY is required, rather than hanging). Nothing else in the plugin
 elevates, and no action writes anywhere except Sunshine's own config/state
 files (always with a backup first).
+
+During cron or unattended background turns, mutating actions (`install`, `start`,
+`configure`, `launch`) are blocked by default unless `allow_unattended_mutations`
+is explicitly enabled in `hermes plugins config sunshine-moonlight`. Read-only
+actions (`discover`, `status`, `preflight`, `verify`, `doctor`, `pair_pin`,
+`pair`, `unpair`) remain available.
 
 - Author: Jeff's laptop Hermes (lewfkrad).
 

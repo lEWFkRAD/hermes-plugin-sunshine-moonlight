@@ -28,6 +28,116 @@ SUNSHINE_CONFIG = os.path.expanduser("~/.config/sunshine/sunshine.yml")
 SUNSHINE_STATE = os.path.expanduser("~/.config/sunshine/sunshine_state.json")
 SUNSHINE_LOG = os.path.expanduser("~/.config/sunshine/sunshine.log")
 
+PLUGIN_ID = "sunshine-moonlight"
+MUTATING_ACTIONS = frozenset({"install", "start", "configure", "launch"})
+_HOST_DEFAULT_ACTIONS = frozenset({"status", "preflight", "pair", "launch", "doctor"})
+_SSH_DEFAULT_ACTIONS = frozenset({"status", "start", "configure", "pair_pin", "unpair", "verify", "doctor"})
+_EXTRA_BIN_DIRS = (
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/var/lib/flatpak/exports/bin",
+)
+
+
+def _sunshine_dir():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.join(os.path.expanduser(xdg), "sunshine")
+    return os.path.dirname(SUNSHINE_CONFIG)
+
+
+def _sunshine_config_path():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.join(_sunshine_dir(), "sunshine.yml")
+    return SUNSHINE_CONFIG
+
+
+def _sunshine_state_path():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.join(_sunshine_dir(), "sunshine_state.json")
+    return SUNSHINE_STATE
+
+
+def _sunshine_log_path():
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return os.path.join(_sunshine_dir(), "sunshine.log")
+    return SUNSHINE_LOG
+
+
+def _plugin_settings():
+    """Read plugins.entries.sunshine-moonlight.settings via Hermes public config API."""
+    defaults = {
+        "default_host": "",
+        "default_ssh_user": "",
+        "default_ssh_host": "",
+        "allow_unattended_mutations": False,
+        "command_timeout_seconds": 30,
+    }
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        raw = load_config_readonly() or {}
+        entries = ((raw.get("plugins") or {}).get("entries") or {})
+        entry = entries.get(PLUGIN_ID) or {}
+        section = entry.get("settings")
+        if not isinstance(section, dict):
+            section = entry.get("config")
+        if isinstance(section, dict):
+            for key in defaults:
+                if key in section and section[key] is not None:
+                    defaults[key] = section[key]
+    except Exception:  # noqa: BLE001 - config is optional outside Hermes
+        pass
+    try:
+        timeout = int(defaults["command_timeout_seconds"])
+    except (TypeError, ValueError):
+        timeout = 30
+    defaults["command_timeout_seconds"] = max(5, min(300, timeout))
+    return defaults
+
+
+def _is_unattended_turn(context=None):
+    """Return True when invoked from cron or an unattended automation turn."""
+    if os.environ.get("HERMES_CRON_JOB_ID", "").strip():
+        return True
+    if os.environ.get("HERMES_UNATTENDED", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    try:
+        from cron.execution_identity import current_cron_execution
+
+        if current_cron_execution() is not None:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from hermes_cli.plugin_session import session_source, turn_origin
+
+        if turn_origin() is not None:
+            return True
+        if session_source() in ("cron", "oneshot", "background"):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _find_binary(names):
+    """Locate a binary on PATH or common Linux user/system locations."""
+    search_dirs = [os.path.expanduser("~/.local/bin"), *_EXTRA_BIN_DIRS]
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+        for directory in search_dirs:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
 
 # Only scalar display/encoder options may be changed through this tool.
 CONFIG_CHOICES = {
@@ -117,31 +227,23 @@ def _ssh(ssh_user, ssh_host, remote_cmd, timeout=30):
     """Run a command on a remote host over SSH (BatchMode; no password prompts)."""
     _validate_ssh(ssh_user, ssh_host)
     target = "%s@%s" % (ssh_user, ssh_host)
+    ssh_bin = _find_binary(("ssh",)) or "ssh"
     # Pass the command as ONE argv element to ssh; ssh concatenates argv and the
     # remote shell re-parses it, so shell operators (||, ;, |) survive.
-    return _run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+    return _run([ssh_bin, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                  "--", target, remote_cmd], timeout=timeout)
 
 
-def _host_run(args, remote_cmd, local_cmd, timeout=30):
+def _host_run(args, remote_cmd, local_cmd, timeout=None):
     """Dispatch: remote over SSH when ssh_user+ssh_host given, else local."""
+    effective_timeout = args.get("_timeout", 30) if timeout is None else timeout
     if args.get("ssh_user") and args.get("ssh_host"):
-        return _ssh(args["ssh_user"], args["ssh_host"], remote_cmd, timeout)
-    return _run(local_cmd, timeout=timeout)
+        return _ssh(args["ssh_user"], args["ssh_host"], remote_cmd, effective_timeout)
+    return _run(local_cmd, timeout=effective_timeout)
 
 
 def _is_local(args):
     return not (args.get("ssh_user") and args.get("ssh_host"))
-
-
-def _user_service_env():
-    """Env prefix for driving a user systemd service over ssh (no login session)."""
-    uid = _run("id -u")[1].strip() if _is_local_implicit() else None
-    return "XDG_RUNTIME_DIR=/run/user/%s " % (uid or os.environ.get("USER_UID", "1000"))
-
-
-def _is_local_implicit():
-    return True  # only called inside local context
 
 
 def _ok(payload):
@@ -175,12 +277,15 @@ def _sunshine_running():
 
 def _encoder_reality():
     """Last 'Found ... encoder' line from the sunshine log."""
-    rc, out = _run("grep -aE 'Found .*encoder' %s 2>/dev/null | tail -1" % shlex.quote(SUNSHINE_LOG))
+    rc, out = _run("grep -aE 'Found .*encoder' %s 2>/dev/null | tail -1" % shlex.quote(_sunshine_log_path()))
     return out.strip() or "no encoder line in log"
 
 
 def _tailscale_hosts():
-    rc, out = _run("tailscale status --peers=true 2>/dev/null")
+    ts_bin = _find_binary(("tailscale",))
+    if not ts_bin:
+        return None
+    rc, out = _run([ts_bin, "status", "--peers=true"])
     if rc != 0:
         return []
     hosts = []
@@ -196,6 +301,14 @@ def _tailscale_hosts():
 def act_discover(args):
     """Find candidate Sunshine hosts: tailnet peers with stream ports open."""
     hosts = _tailscale_hosts()
+    if hosts is None:
+        return _ok({
+            "action": "discover",
+            "sunshine_hosts": [],
+            "peers_without_sunshine": [],
+            "tailscale_installed": False,
+            "hint": "tailscale CLI was not found on PATH; pass host=<ip-or-hostname> directly to preflight/status/doctor.",
+        })
     found, unreachable = [], []
     for h in hosts:
         ports = _probe_ports(h["ip"], timeout=2)
@@ -207,21 +320,24 @@ def act_discover(args):
         "action": "discover",
         "sunshine_hosts": found,
         "peers_without_sunshine": unreachable,
-        "hint": "found entries have the Sunshine web port open; pair with action=pair.",
+        "tailscale_installed": True,
+        "hint": (
+            "found entries have the Sunshine web port open; pair with action=pair."
+            if found
+            else "no tailnet peers had Sunshine port 47984 open; check that Sunshine is running and Tailscale is connected."
+        ),
     })
 
 
 def act_status(args):
     """Installed? running? where?"""
-    rc, out = _host_run(
-        args,
-        "command -v sunshine || echo NO-SUNSHINE; command -v moonlight || echo NO-MOONLIGHT; "
+    status_cmd = (
+        "command -v sunshine || echo NO-SUNSHINE; "
+        "command -v moonlight || command -v moonlight-qt || echo NO-MOONLIGHT; "
         "echo ---; pgrep -a sunshine || echo NO-PROCESS; "
-        "echo ---; ss -tln 2>/dev/null | grep -oE ':(47984|47989|48010|47990)' | sort -u || echo NO-PORTS",
-        "command -v sunshine || echo NO-SUNSHINE; command -v moonlight || echo NO-MOONLIGHT; "
-        "echo ---; pgrep -a sunshine || echo NO-PROCESS; "
-        "echo ---; ss -tln 2>/dev/null | grep -oE ':(47984|47989|48010|47990)' | sort -u || echo NO-PORTS",
+        "echo ---; ss -tln 2>/dev/null | grep -oE ':(47984|47989|48010|47990)' | sort -u || echo NO-PORTS"
     )
+    rc, out = _host_run(args, status_cmd, status_cmd)
     return _ok({"action": "status", "target": args.get("ssh_host") or args.get("host") or "local",
                 "report": out.strip()})
 
@@ -247,16 +363,26 @@ def act_install(args):
     role = args.get("role", "host")
     rc, osr = _run("grep -E '^(ID|ID_LIKE)=' /etc/os-release 2>/dev/null | tr '\\n' ' '")
     pm = None
-    for cand, cmd in (("apt", "sudo apt-get install -y"), ("dnf", "sudo dnf install -y"),
-                      ("pacman", "sudo pacman -S --noconfirm"), ("zypper", "sudo zypper install -y")):
+    for cand, cmd in (("apt", "sudo -n apt-get install -y"), ("dnf", "sudo -n dnf install -y"),
+                      ("pacman", "sudo -n pacman -S --noconfirm"), ("zypper", "sudo -n zypper install -y")):
         if cand in osr or shutil.which(cand):
             pm = cmd
             break
     if not pm:
         return _fail({"error": "no known package manager found", "os_release": osr.strip()})
     pkg = "sunshine" if role == "host" else "moonlight-qt"
-    rc, out = _run("%s %s" % (pm, pkg), timeout=300)
-    return _ok({"action": "install", "package": pkg, "rc": rc, "output_tail": out.strip()[-800:]})
+    install_cmd = "%s %s" % (pm, pkg)
+    rc, out = _run(install_cmd, timeout=300)
+    tail = out.strip()[-800:]
+    payload = {"action": "install", "package": pkg, "rc": rc, "output_tail": tail}
+    if rc != 0:
+        lower = tail.lower()
+        if "password" in lower or "a terminal is required" in lower or "sudo:" in lower:
+            payload["hint"] = (
+                "Non-interactive sudo failed (a password or TTY is required). "
+                "Run manually in a terminal: %s" % install_cmd.replace("sudo -n ", "sudo ", 1)
+            )
+    return _ok(payload)
 
 
 def act_start(args):
@@ -303,8 +429,9 @@ def act_configure(args):
     _validate_settings(settings)
     if not settings:
         return _fail({"error": "configure needs settings={...}"})
+    local_cfg = _sunshine_config_path()
     rc, existing = _host_run(args, 'cat "$HOME/.config/sunshine/sunshine.yml" 2>/dev/null || true',
-                             "cat %s 2>/dev/null || true" % shlex.quote(SUNSHINE_CONFIG))
+                             "cat %s 2>/dev/null || true" % shlex.quote(local_cfg))
     lines = {}
     for line in (existing or "").splitlines():
         m = re.match(r"^([a-zA-Z0-9_]+):\s*(.*)$", line.strip())
@@ -313,21 +440,26 @@ def act_configure(args):
     for k, v in settings.items():
         lines[k] = str(v).lower() if isinstance(v, bool) else str(v)
     body = "\n".join("%s: %s" % (k, v) for k, v in lines.items()) + "\n"
-    b64 = __import__("base64").b64encode(body.encode()).decode()
-    write = ("mkdir -p ~/.config/sunshine && cp -n %s %s.bak-preplugin 2>/dev/null; "
+    b64 = base64.b64encode(body.encode()).decode()
+    quoted_cfg = shlex.quote(local_cfg)
+    quoted_dir = shlex.quote(os.path.dirname(local_cfg))
+    write = ("mkdir -p %s && cp -n %s %s.bak-preplugin 2>/dev/null; "
              "printf %%s '%s' | base64 -d > %s && echo WROTE"
-             % (shlex.quote(SUNSHINE_CONFIG), shlex.quote(SUNSHINE_CONFIG), b64, shlex.quote(SUNSHINE_CONFIG)))
-    remote_write = write.replace(shlex.quote(SUNSHINE_CONFIG), '"$HOME/.config/sunshine/sunshine.yml"')
+             % (quoted_dir, quoted_cfg, quoted_cfg, b64, quoted_cfg))
+    remote_write = ('mkdir -p "$HOME/.config/sunshine" && '
+                    'cp -n "$HOME/.config/sunshine/sunshine.yml" "$HOME/.config/sunshine/sunshine.yml.bak-preplugin" 2>/dev/null; '
+                    "printf %%s '%s' | base64 -d > \"$HOME/.config/sunshine/sunshine.yml\" && echo WROTE" % b64)
     rc, out = _host_run(args, remote_write, write)
     return _ok({"action": "configure", "written": settings, "output": out.strip(),
-                "backup": SUNSHINE_CONFIG + ".bak-preplugin",
+                "backup": local_cfg + ".bak-preplugin",
                 "note": "restart the service (action=start state=restart) to apply."})
 
 
 def act_pair_pin(args):
     """List paired clients from sunshine_state.json (PIN entry is interactive on host)."""
+    local_state = _sunshine_state_path()
     rc, out = _host_run(args, 'cat "$HOME/.config/sunshine/sunshine_state.json" 2>/dev/null || echo NO-STATE',
-                        "cat %s 2>/dev/null || echo NO-STATE" % shlex.quote(SUNSHINE_STATE))
+                        "cat %s 2>/dev/null || echo NO-STATE" % shlex.quote(local_state))
     clients = []
     try:
         state = json.loads(out)
@@ -347,7 +479,7 @@ def act_pair_pin(args):
 def act_pair(args):
     """Client-side pairing reality + verification hook."""
     host = args.get("host")
-    rc, ml = _run("command -v moonlight || echo NO-MOONLIGHT")
+    rc, ml = _run("command -v moonlight || command -v moonlight-qt || echo NO-MOONLIGHT")
     instructions = [
         "1. On the client: open Moonlight (GUI) and 'add host' -> %s." % (host or "<host>"),
         "2. Moonlight shows a 4-digit PIN.",
@@ -419,10 +551,12 @@ def act_launch(args):
     if not all(ports.get(p) == "OPEN" for p in STREAM_PORTS):
         return _fail({"error": "host ports not open", "ports": ports,
                       "hint": "run action=preflight / check tailscale freshness first."})
-    rc, moonlight = _run("command -v moonlight || echo NO-MOONLIGHT")
-    if "NO-MOONLIGHT" in moonlight:
+    rc, moonlight = _run("command -v moonlight || command -v moonlight-qt || echo NO-MOONLIGHT")
+    if "NO-MOONLIGHT" in moonlight or not moonlight.strip():
         return _fail({"error": "moonlight not installed on this client",
                       "hint": "action=install role=client"})
+    moonlight_name = os.path.basename(moonlight.strip().splitlines()[0].strip())
+    moonlight_bin = moonlight_name if moonlight_name in ("moonlight", "moonlight-qt") else "moonlight"
     # Harvest the live desktop session env (agent terminals lack it).
     rc, pids = _run("pgrep -u $(id -u) -x Hyprland | head -1")
     session_env = {}
@@ -441,7 +575,7 @@ def act_launch(args):
             pass
     res = args.get("resolution")
     app = (args.get("apps") or [""])[0]
-    cmd = ["moonlight", "stream", *(["-res", res] if res else []),
+    cmd = [moonlight_bin, "stream", *(["-res", res] if res else []),
            host, *([app] if app else [])]
     p = subprocess.Popen(cmd, env={**os.environ, **session_env},
                          stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -503,12 +637,43 @@ ACTIONS = {
 
 
 def game_stream_handler(params, **kwargs):
+    params = params if isinstance(params, dict) else {}
     action = params.get("action", "")
     fn = ACTIONS.get(action)
     if fn is None:
         return _fail({"error": "unknown action %r" % action, "known": sorted(ACTIONS)})
     try:
-        _validate_args(params)
-        return fn(params)
+        settings = _plugin_settings()
+        effective = dict(params)
+        default_host = str(settings.get("default_host") or "").strip()
+        if default_host and "host" not in effective and action in _HOST_DEFAULT_ACTIONS:
+            effective["host"] = default_host
+        default_user = str(settings.get("default_ssh_user") or "").strip()
+        default_ssh_host = str(settings.get("default_ssh_host") or "").strip()
+        if (
+            default_user
+            and default_ssh_host
+            and "ssh_user" not in effective
+            and "ssh_host" not in effective
+            and action in _SSH_DEFAULT_ACTIONS
+        ):
+            effective["ssh_user"] = default_user
+            effective["ssh_host"] = default_ssh_host
+        _validate_args(effective)
+        if (
+            action in MUTATING_ACTIONS
+            and _is_unattended_turn(kwargs)
+            and not bool(settings.get("allow_unattended_mutations", False))
+        ):
+            return _fail({
+                "error": "mutating action %r is blocked during unattended/cron runs" % action,
+                "action": action,
+                "hint": (
+                    "Run this action interactively, or enable allow_unattended_mutations via "
+                    "'hermes plugins config sunshine-moonlight'."
+                ),
+            })
+        effective["_timeout"] = settings["command_timeout_seconds"]
+        return fn(effective)
     except Exception as e:  # noqa: BLE001
         return _fail({"error": "%s: %s" % (type(e).__name__, e), "action": action})

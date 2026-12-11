@@ -1,8 +1,39 @@
+manifest_version: 2
 name: sunshine-moonlight
-version: "0.1.0"
+label: Sunshine / Moonlight
+version: "0.2.0"
 description: "Set up and diagnose Moonlight game streaming (Sunshine host <-> Moonlight client) between machines that run Hermes. One tool, action-based: discover hosts on the tailnet/LAN, preflight ports, install+start Sunshine, pair clients, verify encoders, and launch a stream. Writes to remote machines only over SSH and only when the action says so."
 author: Jeff's laptop Hermes
 kind: standalone
 requires_hermes: ">=0.21.3"
+platforms:
+  - linux
 provides_tools:
   - game_stream
+provides_hooks: []
+config_schema:
+  default_host:
+    type: str
+    default: ""
+    label: Default Sunshine host
+    description: Default tailnet name or IP used when a tool call omits host.
+  default_ssh_user:
+    type: str
+    default: ""
+    label: Default SSH user
+    description: Optional default SSH username paired with default_ssh_host for remote actions.
+  default_ssh_host:
+    type: str
+    default: ""
+    label: Default SSH target
+    description: Optional default SSH hostname or IP paired with default_ssh_user for remote actions.
+  allow_unattended_mutations:
+    type: bool
+    default: false
+    label: Allow mutating actions in unattended runs
+    description: Permit install, start, configure, and launch during cron or unattended background turns (off by default).
+  command_timeout_seconds:
+    type: int
+    default: 30
+    label: Command timeout (seconds)
+    description: Default timeout for local and SSH commands (5 to 300 seconds).
